@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use mplot::prelude::{
-    AxesStyle, Figure, FigureBuilder, FillBetweenStyle, GridPos, GridStyle, HistStyle, LegendStyle,
-    LineDash, LineStyle, Marker, SaveOptions, Size,
+    AxesStyle, Figure, FigureBuilder, FillBetweenStyle, GridPos, HistStyle, LegendStyle, LineDash,
+    LineStyle, Marker, SaveOptions, Size,
 };
-use mplot::Color;
+use mplot::{Color, Theme};
 
 use crate::array::{percentile, quantile};
 use crate::csv_io::{column_index, parse_f64, read_csv};
@@ -32,16 +32,11 @@ const SAVE_PAD_GRID_INCHES: f64 = 0.28;
 const SAVE_PAD_SINGLE_INCHES: f64 = 0.25;
 const HISTOGRAM_BINS: usize = 20;
 
-// Keep these in sync with mplot's technical palette while the dependency pin
-// predates Theme::Technical and Color::TECHNICAL.
-const TECHNICAL_INKS: [&str; 8] = [
-    "#007C9A", "#A86400", "#BA3F2B", "#007A64", "#4056A6", "#64751D", "#9B426B", "#4D687C",
-];
 const TRACE_ALPHA: f64 = 0.35;
 const IQR_ALPHA: f64 = 0.24;
 
 fn sample_color(sample: usize) -> Color {
-    Color::hex(TECHNICAL_INKS[sample % TECHNICAL_INKS.len()])
+    Color::TECHNICAL[sample % Color::TECHNICAL.len()]
 }
 
 fn median_color(ink: Color) -> Color {
@@ -49,15 +44,6 @@ fn median_color(ink: Color) -> Color {
     let [red, green, blue] =
         [ink.r, ink.g, ink.b].map(|channel| (u16::from(channel) * 3 / 4) as u8);
     Color::rgb(red, green, blue)
-}
-
-fn technical_axes() -> AxesStyle {
-    AxesStyle::new().despine().grid_style(
-        GridStyle::new()
-            .color(Color::hex("#56718D"))
-            .alpha(0.20)
-            .width(0.6),
-    )
 }
 
 /// Death-reporter fluorescence trace plots + `results/<sample>/traces.xlsx`.
@@ -194,7 +180,8 @@ pub(crate) fn write_threshold_curve_plot(
                     .label("Dead"),
             );
             panel.axes(count_axes(
-                technical_axes()
+                AxesStyle::new()
+                    .despine()
                     .title(format!("{label} (PI cutoff {threshold})"))
                     .x_label("time (min)")
                     .y_label("cells")
@@ -319,7 +306,8 @@ pub fn run_plot_survival(
             panel.line(&x, &y, trace_line_style(color, 1.0).width(2.0).label(label));
         }
         panel.axes(
-            technical_axes()
+            AxesStyle::new()
+                .despine()
                 .title("Cell viability")
                 .x_label("time (min)")
                 .y_label("viable cells (%)")
@@ -399,7 +387,8 @@ pub fn run_plot_kill(
             let y: Vec<f64> = points.iter().map(|point| point.1).collect();
             panel.line(&x, &y, trace_line_style(sample_color(*sample), 1.0));
             panel.axes(count_axes(
-                technical_axes()
+                AxesStyle::new()
+                    .despine()
                     .title(label)
                     .x_label("time (min)")
                     .y_label("N(alive)")
@@ -506,7 +495,8 @@ pub fn run_plot_death_times(
                     .label("n crops"),
             );
             panel.axes(count_axes(
-                technical_axes()
+                AxesStyle::new()
+                    .despine()
                     .title(label)
                     .x_label("time (min)")
                     .y_label("n crops")
@@ -606,6 +596,7 @@ fn figure_builder_for_grid(nrows: usize, ncols: usize) -> FigureBuilder {
 
 fn figure_builder(width_in: f64, height_in: f64, h_gap: f64, v_gap: f64) -> FigureBuilder {
     Figure::builder()
+        .theme(Theme::Technical)
         .size(Size::inches(width_in, height_in))
         .label_fontsize(LABEL_FONTSIZE)
         .tick_fontsize(TICK_FONTSIZE)
@@ -954,7 +945,8 @@ fn write_subplot_grid(
                 let y: Vec<f64> = trace.iter().map(|(_, value)| *value).collect();
                 panel.line(&x, &y, trace_line_style(color, TRACE_ALPHA));
             }
-            let mut axes = technical_axes()
+            let mut axes = AxesStyle::new()
+                .despine()
                 .title(title)
                 .x_label("time (min)")
                 .y_label(metric.label())
@@ -1055,7 +1047,8 @@ fn write_summary_subplot_grid(
                 1.0
             };
 
-            let mut axes = technical_axes()
+            let mut axes = AxesStyle::new()
+                .despine()
                 .title(title)
                 .x_label("time (min)")
                 .y_label(metric.label())
@@ -1120,6 +1113,9 @@ mod tests {
         .unwrap();
 
         let svg = std::fs::read_to_string(path).unwrap();
+        assert!(svg.contains("fill=\"#F4F7FA\""));
+        assert!(svg.contains("fill=\"#FBFDFF\""));
+        assert!(svg.contains("stroke=\"#56718D\""));
         // Assay sample 1 is amber even in a single-panel figure.
         assert!(svg
             .lines()
