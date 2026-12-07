@@ -141,3 +141,12 @@ also uses `requirements-embedding.txt`.
 ## Paper figures
 
 One-off figure scripts that are not CLI commands live in `scripts/`. For example, `scripts/plot_fig6.py` reads `runs/viability/inference.json` and writes paper figures to an external repo path configured in the script.
+
+## Workspace trace colors
+
+Samples take a technical ink from the zero-based `assay.json` sample order.
+The cycle wraps after eight samples. In order, the inks are `#007C9A`,
+`#A86400`, `#BA3F2B`, `#007A64`, `#4056A6`, `#64751D`, `#9B426B`,
+and `#4D687C`. Individual traces use 35% opacity. The summary uses a 24%
+IQR band in the sample ink, an opaque solid median in a darker shade, and
+an opaque dashed mean in the ink two positions ahead in the cycle.
