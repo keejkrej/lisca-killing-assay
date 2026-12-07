@@ -1,14 +1,14 @@
 //! Figures for killing assays (`killing-death-reporter` and `killing-engagement`).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use mplot::prelude::{
     AxesStyle, Figure, FigureBuilder, FillBetweenStyle, GridPos, HistStyle, LegendStyle, LineDash,
-    LineStyle, SaveOptions, Size, TickFormat,
+    LineStyle, Marker, SaveOptions, Size,
 };
-use mplot::Color;
+use mplot::{Color, Theme};
 
 use crate::array::{percentile, quantile};
 use crate::csv_io::{column_index, parse_f64, read_csv};
@@ -18,6 +18,7 @@ use crate::traces_pack::{
     discover_trace_csvs, group_trace_rows, load_trace_panels_by_sample, publish_sample_traces_xlsx,
     TracePanel,
 };
+use crate::viability::{validate_threshold, CellCounts};
 
 const FIGURE_SINGLE_WIDTH_IN: f64 = 6.5;
 const FIGURE_SINGLE_HEIGHT_IN: f64 = 5.5;
@@ -31,24 +32,63 @@ const SAVE_PAD_GRID_INCHES: f64 = 0.28;
 const SAVE_PAD_SINGLE_INCHES: f64 = 0.25;
 const HISTOGRAM_BINS: usize = 20;
 
-const SURVIVAL_PALETTE: [&str; 10] = [
-    "#1f77b4", "#d62728", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f",
-    "#bcbd22", "#17becf",
-];
+const TRACE_ALPHA: f64 = 0.35;
+const IQR_ALPHA: f64 = 0.24;
+
+fn sample_color(sample: usize) -> Color {
+    Color::TECHNICAL[sample % Color::TECHNICAL.len()]
+}
+
+fn median_color(ink: Color) -> Color {
+    // Darken the sample ink so the median and the IQR also have distinct legend keys.
+    let [red, green, blue] =
+        [ink.r, ink.g, ink.b].map(|channel| (u16::from(channel) * 3 / 4) as u8);
+    Color::rgb(red, green, blue)
+}
 
 /// Death-reporter fluorescence trace plots + `results/<sample>/traces.xlsx`.
 pub fn run_plot_traces(
     workspace: &Path,
     mapping: &SampleMapping,
     interval: f64,
-    columns: Option<usize>,
+    _columns: Option<usize>,
+) -> Result<(), String> {
+    run_plot_traces_with_threshold(workspace, mapping, interval, None)
+}
+
+/// Plot corrected fluorescence with an optional horizontal PI intensity cutoff.
+pub fn run_plot_traces_with_threshold(
+    workspace: &Path,
+    mapping: &SampleMapping,
+    interval: f64,
+    threshold: Option<f64>,
 ) -> Result<(), String> {
     if interval <= 0.0 {
         return Err(format!("interval must be > 0, got {interval}"));
     }
-    let _ = columns;
-    let csvs = discover_trace_csvs(&workspace.join("analysis"))?;
-    let panels = load_trace_panels_by_sample(&csvs, "corrected", mapping)?;
+    validate_threshold(threshold)?;
+    let analysis = workspace.join("analysis");
+    let mut pi_mapping;
+    let (csvs, trace_mapping) = if threshold.is_some() {
+        pi_mapping = mapping.clone();
+        let mut paths = BTreeSet::new();
+        for sample in &mut pi_mapping.0 {
+            sample.signal.truncate(1);
+            let Some(&channel) = sample.signal.first() else {
+                return Err(format!("sample '{}' has no signal channel", sample.name));
+            };
+            for position in &sample.positions {
+                let path = analysis.join(format!("Pos{position}/ch{channel}.csv"));
+                if path.is_file() {
+                    paths.insert(path);
+                }
+            }
+        }
+        (paths.into_iter().collect(), &pi_mapping)
+    } else {
+        (discover_trace_csvs(&analysis)?, mapping)
+    };
+    let panels = load_trace_panels_by_sample(&csvs, "corrected", trace_mapping)?;
     if panels.is_empty() {
         return Err("no fluorescence trace panels to plot".to_string());
     }
@@ -65,7 +105,7 @@ pub fn run_plot_traces(
             workspace.join("results").join(dirname)
         },
         "traces",
-        "fluorescence",
+        TraceMetric::Fluorescence { threshold },
         interval,
         mapping,
     )
@@ -96,10 +136,69 @@ pub fn run_plot_engagement_traces(
             workspace.join("results").join(dirname)
         },
         "engagement_traces",
-        "engagers",
+        TraceMetric::EngagerCount,
         interval_minutes,
         mapping,
     )
+}
+
+pub(crate) fn write_threshold_curve_plot(
+    path: &Path,
+    mapping: &SampleMapping,
+    interval: f64,
+    threshold: f64,
+    by_sample: &BTreeMap<usize, BTreeMap<u32, CellCounts>>,
+) -> Result<(), String> {
+    let columns = by_sample.len().min(2);
+    let (rows, cols) = grid_dimensions(by_sample.len(), columns);
+    let mut builder = figure_builder_for_grid(rows, cols);
+    for (index, (&sample, frames)) in by_sample.iter().enumerate() {
+        let label = sample_label(sample, mapping);
+        let time: Vec<_> = frames.keys().map(|&t| f64::from(t) * interval).collect();
+        let alive: Vec<_> = frames.values().map(|counts| counts.alive as f64).collect();
+        let dead: Vec<_> = frames.values().map(|counts| counts.dead as f64).collect();
+        let max_x = time.last().copied().unwrap_or_default().max(interval);
+        let max_total = frames
+            .values()
+            .map(|counts| counts.alive + counts.dead)
+            .max()
+            .unwrap_or(1) as f64;
+
+        builder = builder.panel(GridPos::new(rows, cols, index + 1), move |panel| {
+            panel.line(
+                &time,
+                &alive,
+                trace_line_style(Color::hex("#007A64"), 1.0)
+                    .marker(Marker::Circle)
+                    .label("Alive"),
+            );
+            panel.line(
+                &time,
+                &dead,
+                trace_line_style(Color::hex("#BA3F2B"), 1.0)
+                    .marker(Marker::Square)
+                    .label("Dead"),
+            );
+            panel.axes(count_axes(
+                AxesStyle::new()
+                    .despine()
+                    .title(format!("{label} (PI cutoff {threshold})"))
+                    .x_label("time (min)")
+                    .y_label("cells")
+                    .x_range(0.0, max_x)
+                    .legend(LegendStyle::show()),
+                0.0,
+                max_total * 1.08,
+            ));
+        });
+    }
+    for index in by_sample.len()..rows * cols {
+        builder = builder.panel(GridPos::new(rows, cols, index + 1), |panel| {
+            panel.axes(AxesStyle::new().hide(true));
+        });
+    }
+    let figure = builder.build().map_err(|error| error.to_string())?;
+    save_figure(&figure, path, SAVE_PAD_GRID_INCHES)
 }
 
 /// Combined sample survival curve (`results/survival_curve.png`).
@@ -197,7 +296,7 @@ pub fn run_plot_survival(
 
     let builder = figure_builder_single().panel(GridPos::new(1, 1, 1), move |panel| {
         for (&sample, points) in &grouped {
-            let color = SURVIVAL_PALETTE[sample % SURVIVAL_PALETTE.len()];
+            let color = sample_color(sample);
             let label = labels
                 .get(&sample)
                 .cloned()
@@ -208,6 +307,7 @@ pub fn run_plot_survival(
         }
         panel.axes(
             AxesStyle::new()
+                .despine()
                 .title("Cell viability")
                 .x_label("time (min)")
                 .y_label("viable cells (%)")
@@ -285,15 +385,17 @@ pub fn run_plot_kill(
         builder = builder.panel(GridPos::new(rows, cols, index + 1), move |panel| {
             let x: Vec<f64> = points.iter().map(|point| point.0).collect();
             let y: Vec<f64> = points.iter().map(|point| point.1).collect();
-            panel.line(&x, &y, trace_line_style("steelblue", 1.0));
-            panel.axes(
+            panel.line(&x, &y, trace_line_style(sample_color(*sample), 1.0));
+            panel.axes(count_axes(
                 AxesStyle::new()
+                    .despine()
                     .title(label)
                     .x_label("time (min)")
                     .y_label("N(alive)")
-                    .x_range(0.0, max_x.max(interval))
-                    .y_range(0.0, max_y.max(1.0)),
-            );
+                    .x_range(0.0, max_x.max(interval)),
+                0.0,
+                max_y,
+            ));
         });
     }
 
@@ -389,17 +491,19 @@ pub fn run_plot_death_times(
                 &values,
                 HistStyle::new()
                     .bins(HISTOGRAM_BINS)
-                    .color(Color::hex("steelblue"))
+                    .color(sample_color(*sample))
                     .label("n crops"),
             );
-            panel.axes(
+            panel.axes(count_axes(
                 AxesStyle::new()
+                    .despine()
                     .title(label)
                     .x_label("time (min)")
                     .y_label("n crops")
-                    .x_range(x_min, x_max)
-                    .y_range(0.0, max_count.max(1.0)),
-            );
+                    .x_range(x_min, x_max),
+                0.0,
+                max_count,
+            ));
         });
     }
 
@@ -443,11 +547,9 @@ fn load_engagement_panels(
             .collect::<Vec<_>>();
         let entry = grouped.entry(sample).or_insert_with(|| TracePanel {
             sample,
-            paths: Vec::new(),
             traces: Vec::new(),
             y_values: Vec::new(),
         });
-        entry.paths.push(path.clone());
         entry.traces.extend(traces);
         entry.y_values.extend(y_values);
     }
@@ -494,6 +596,7 @@ fn figure_builder_for_grid(nrows: usize, ncols: usize) -> FigureBuilder {
 
 fn figure_builder(width_in: f64, height_in: f64, h_gap: f64, v_gap: f64) -> FigureBuilder {
     Figure::builder()
+        .theme(Theme::Technical)
         .size(Size::inches(width_in, height_in))
         .label_fontsize(LABEL_FONTSIZE)
         .tick_fontsize(TICK_FONTSIZE)
@@ -501,11 +604,8 @@ fn figure_builder(width_in: f64, height_in: f64, h_gap: f64, v_gap: f64) -> Figu
         .gaps(h_gap, v_gap)
 }
 
-fn trace_line_style(color_name: &str, alpha: f64) -> LineStyle {
-    LineStyle::new()
-        .color(Color::hex(color_name))
-        .alpha(alpha)
-        .width(1.5)
+fn trace_line_style(color: Color, alpha: f64) -> LineStyle {
+    LineStyle::new().color(color).alpha(alpha).width(1.5)
 }
 
 fn save_figure(figure: &Figure, path: &Path, pad_inches: f64) -> Result<(), String> {
@@ -622,36 +722,6 @@ fn sample_subplot_title(sample: usize, trace_count: usize, mapping: &SampleMappi
     format!("{label} ({trace_count} traces)")
 }
 
-fn sample_trace_naming_haystack(
-    sample: usize,
-    paths: &[PathBuf],
-    mapping: &SampleMapping,
-) -> String {
-    let mut parts = vec![sample_label(sample, mapping)];
-    for path in paths {
-        if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
-            parts.push(name.to_string());
-        }
-    }
-    parts.join(" ")
-}
-
-fn trace_color_alpha(haystack: &str) -> (&'static str, f64) {
-    let lower = haystack.to_lowercase();
-    let color = if lower.contains("egfp") || lower.contains("gfp") {
-        "green"
-    } else if lower.contains("mcherry") {
-        "red"
-    } else if lower.contains("yfp") {
-        "yellow"
-    } else if lower.contains("bfp") {
-        "blue"
-    } else {
-        "gray"
-    };
-    (color, 0.1)
-}
-
 #[derive(Debug, Clone)]
 struct SampleSummary {
     t_minutes: Vec<f64>,
@@ -729,11 +799,58 @@ fn companion_plot_path(primary: &Path, suffix: &str) -> PathBuf {
     primary.with_file_name(format!("{stem}_{suffix}.png"))
 }
 
-pub(crate) fn write_per_sample_metric_plots(
+#[derive(Clone, Copy)]
+enum TraceMetric {
+    Fluorescence { threshold: Option<f64> },
+    EngagerCount,
+}
+
+impl TraceMetric {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fluorescence { threshold: None } => "fluorescence",
+            Self::Fluorescence { threshold: Some(_) } => "corrected PI fluorescence",
+            Self::EngagerCount => "engagers",
+        }
+    }
+
+    fn trace_ylim(self, values: &[f64]) -> (f64, f64) {
+        let (low, high) = percentile_ylim(values);
+        match self {
+            Self::EngagerCount => (0.0, high.max(1.0)),
+            Self::Fluorescence {
+                threshold: Some(cutoff),
+            } if cutoff <= low || cutoff >= high => {
+                let min = low.min(cutoff);
+                let max = high.max(cutoff);
+                let pad = (max - min) * 0.05;
+                (min - pad, max + pad)
+            }
+            Self::Fluorescence { .. } => (low, high),
+        }
+    }
+}
+
+fn count_axes(axes: AxesStyle, low: f64, high: f64) -> AxesStyle {
+    let first = low.floor().max(0.0) as u64;
+    let last = (high.ceil() as u64).max(first.saturating_add(1));
+    let span = last - first;
+    let step = span.div_ceil(5).max(1);
+    let counts: Vec<_> = (0..=span / step)
+        .map(|index| first + index * step)
+        .collect();
+    let ticks: Vec<_> = counts.iter().map(|&count| count as f64).collect();
+    let labels: Vec<_> = counts.iter().map(u64::to_string).collect();
+    // TODO: Use TickFormat::Integer when the mplot pin exposes it.
+    axes.y_range(first as f64, last as f64)
+        .y_tick_labels(&ticks, &labels)
+}
+
+fn write_per_sample_metric_plots(
     panels: &[TracePanel],
     sample_dir: impl Fn(usize) -> PathBuf,
     file_stem: &str,
-    y_label: &str,
+    metric: TraceMetric,
     interval: f64,
     mapping: &SampleMapping,
 ) -> Result<(), String> {
@@ -744,7 +861,7 @@ pub(crate) fn write_per_sample_metric_plots(
     for panel in panels {
         all_y.extend_from_slice(&panel.y_values);
     }
-    let shared_ylim = percentile_ylim(&all_y);
+    let shared_ylim = metric.trace_ylim(&all_y);
     let summaries: Vec<Option<SampleSummary>> = panels
         .iter()
         .map(|panel| sample_summary_curves(&panel.traces, interval))
@@ -762,15 +879,15 @@ pub(crate) fn write_per_sample_metric_plots(
         let dir = sample_dir(panel.sample);
         std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
         let primary = dir.join(format!("{file_stem}.png"));
-        let own = percentile_ylim(&panel.y_values);
+        let own = metric.trace_ylim(&panel.y_values);
         let one = std::slice::from_ref(panel);
         let summary = summaries.get(index).unwrap_or(&None);
         let own_summary = summary_ylim(summary.as_ref());
-        write_subplot_grid(one, &primary, y_label, interval, None, mapping, |_| own)?;
+        write_subplot_grid(one, &primary, metric, interval, None, mapping, |_| own)?;
         write_subplot_grid(
             one,
             &companion_plot_path(&primary, "shared_y"),
-            y_label,
+            metric,
             interval,
             None,
             mapping,
@@ -781,7 +898,7 @@ pub(crate) fn write_per_sample_metric_plots(
             one,
             std::slice::from_ref(summary),
             &summary_plot,
-            y_label,
+            metric,
             None,
             mapping,
             |_| own_summary,
@@ -790,7 +907,7 @@ pub(crate) fn write_per_sample_metric_plots(
             one,
             std::slice::from_ref(summary),
             &companion_plot_path(&summary_plot, "shared_y"),
-            y_label,
+            metric,
             None,
             mapping,
             |_| shared_summary,
@@ -802,7 +919,7 @@ pub(crate) fn write_per_sample_metric_plots(
 fn write_subplot_grid(
     panels: &[TracePanel],
     output_plot: &Path,
-    y_label: &str,
+    metric: TraceMetric,
     interval: f64,
     columns: Option<usize>,
     mapping: &SampleMapping,
@@ -819,30 +936,36 @@ fn write_subplot_grid(
             .flat_map(|trace| trace.iter().map(|point| point.0))
             .fold(0.0f64, f64::max)
             * interval;
-        let (color, alpha) = trace_color_alpha(&sample_trace_naming_haystack(
-            panel.sample,
-            &panel.paths,
-            mapping,
-        ));
+        let color = sample_color(panel.sample);
         let title = sample_subplot_title(panel.sample, panel.traces.len(), mapping);
         let traces = panel.traces.clone();
-        let y_label = y_label.to_string();
-        let y_scientific = y_label.contains("intensity");
-
         builder = builder.panel(GridPos::new(rows, cols, index + 1), move |panel| {
             for trace in &traces {
                 let x: Vec<f64> = trace.iter().map(|(time, _)| time * interval).collect();
                 let y: Vec<f64> = trace.iter().map(|(_, value)| *value).collect();
-                panel.line(&x, &y, trace_line_style(color, alpha));
+                panel.line(&x, &y, trace_line_style(color, TRACE_ALPHA));
             }
             let mut axes = AxesStyle::new()
+                .despine()
                 .title(title)
                 .x_label("time (min)")
-                .y_label(y_label)
+                .y_label(metric.label())
                 .y_range(y_low, y_high)
                 .x_range(0.0, max_t.max(interval));
-            if y_scientific {
-                axes = axes.y_tick_format(TickFormat::Scientific);
+            match metric {
+                TraceMetric::EngagerCount => axes = count_axes(axes, y_low, y_high),
+                TraceMetric::Fluorescence {
+                    threshold: Some(threshold),
+                } => {
+                    panel.axhline(
+                        threshold,
+                        trace_line_style(Color::hex("#BA3F2B"), 1.0)
+                            .dash(LineDash::Dashed)
+                            .label(format!("PI cutoff {threshold}")),
+                    );
+                    axes = axes.legend(LegendStyle::show());
+                }
+                TraceMetric::Fluorescence { threshold: None } => {}
             }
             panel.axes(axes);
         });
@@ -867,7 +990,7 @@ fn write_summary_subplot_grid(
     panels: &[TracePanel],
     summaries: &[Option<SampleSummary>],
     output_plot: &Path,
-    y_label: &str,
+    metric: TraceMetric,
     columns: Option<usize>,
     mapping: &SampleMapping,
     ylim_for_panel: impl Fn(usize) -> (f64, f64),
@@ -877,13 +1000,8 @@ fn write_summary_subplot_grid(
 
     for (index, panel) in panels.iter().enumerate() {
         let (y_low, y_high) = ylim_for_panel(index);
-        let (color, _alpha) = trace_color_alpha(&sample_trace_naming_haystack(
-            panel.sample,
-            &panel.paths,
-            mapping,
-        ));
-        let y_label = y_label.to_string();
-        let y_scientific = y_label.contains("intensity");
+        let color = sample_color(panel.sample);
+        let mean_color = sample_color(panel.sample + 2);
         let summary = summaries.get(index).and_then(|value| value.as_ref());
         let title = sample_subplot_title(
             panel.sample,
@@ -899,23 +1017,23 @@ fn write_summary_subplot_grid(
                     &summary.q25,
                     &summary.q75,
                     FillBetweenStyle::new()
-                        .color(Color::hex(color))
-                        .alpha(0.25)
+                        .color(color)
+                        .alpha(IQR_ALPHA)
                         .label("IQR"),
                 );
                 p.line(
                     &summary.t_minutes,
                     &summary.median,
-                    trace_line_style(color, 1.0)
-                        .width(1.8)
+                    trace_line_style(median_color(color), 1.0)
+                        .width(2.4)
                         .dash(LineDash::Solid)
                         .label("median"),
                 );
                 p.line(
                     &summary.t_minutes,
                     &summary.mean,
-                    trace_line_style(color, 1.0)
-                        .width(1.5)
+                    trace_line_style(mean_color, 1.0)
+                        .width(2.0)
                         .dash(LineDash::Dashed)
                         .label("mean"),
                 );
@@ -930,13 +1048,14 @@ fn write_summary_subplot_grid(
             };
 
             let mut axes = AxesStyle::new()
+                .despine()
                 .title(title)
                 .x_label("time (min)")
-                .y_label(y_label)
+                .y_label(metric.label())
                 .y_range(y_low, y_high)
                 .x_range(0.0, max_t);
-            if y_scientific {
-                axes = axes.y_tick_format(TickFormat::Scientific);
+            if matches!(metric, TraceMetric::EngagerCount) {
+                axes = count_axes(axes, y_low, y_high);
             }
             if show_legend && summary.is_some() {
                 axes = axes.legend(LegendStyle::show());
@@ -967,6 +1086,44 @@ mod tests {
     use super::*;
     use crate::engagement::write_engagement_summary;
     use crate::sample::SampleAnalysis;
+
+    #[test]
+    fn summary_uses_sample_ink_and_distinct_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary.svg");
+        let panel = TracePanel {
+            sample: 1,
+            traces: vec![
+                vec![(0.0, 1.0), (1.0, 2.0)],
+                vec![(0.0, 2.0), (1.0, 4.0)],
+                vec![(0.0, 6.0), (1.0, 8.0)],
+            ],
+            y_values: vec![],
+        };
+        let summary = sample_summary_curves(&panel.traces, 10.0);
+        write_summary_subplot_grid(
+            &[panel],
+            &[summary],
+            &path,
+            TraceMetric::EngagerCount,
+            None,
+            &SampleMapping::default(),
+            |_| (0.0, 10.0),
+        )
+        .unwrap();
+
+        let svg = std::fs::read_to_string(path).unwrap();
+        assert!(svg.contains("fill=\"#F4F7FA\""));
+        assert!(svg.contains("fill=\"#FBFDFF\""));
+        assert!(svg.contains("stroke=\"#56718D\""));
+        // Assay sample 1 is amber even in a single-panel figure.
+        assert!(svg
+            .lines()
+            .any(|line| { line.contains("fill=\"#A86400\"") && line.contains("opacity=\"0.239") }));
+        assert!(svg.contains("stroke=\"#7E4B00\"")); // dark amber median
+        assert!(svg.contains("stroke=\"#007A64\"")); // teal mean
+        assert_eq!(sample_color(9), sample_color(1));
+    }
 
     #[test]
     fn subplot_grid_shape_one_to_twelve() {
@@ -1112,6 +1269,12 @@ roi,t,minutes,tumor_cells,t_cells,engagements
         assert!(root.join("results/survival_curve.png").is_file());
         assert!(root.join("results/kill_curve.png").is_file());
         assert!(root.join("results/death_times.csv").is_file());
+        assert!(root.join("results/death_times.png").is_file());
+
+        crate::run_death_reporter_pipeline_with_threshold(root, &mapping, 2.75, Some(100.0))
+            .unwrap();
+        assert!(root.join("results/pi_threshold_curve.csv").is_file());
+        assert!(root.join("results/pi_threshold_curve.png").is_file());
         assert!(root.join("results/death_times.png").is_file());
     }
 }
