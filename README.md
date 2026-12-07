@@ -13,6 +13,22 @@ Death-reporter fluorescence and fluorescent engagement are the Studio measuremen
 
 `lisca-analyze killing-death-reporter` and `lisca-analyze killing-engagement` in [keejkrej/lisca](https://github.com/keejkrej/lisca) run those measurements. Each command requires an `assay.json` type of the same name. There is no assay id `killing`. They arrive with Lisca PR 159 and are not on `lisca` `main` until that PR merges.
 
+For PI death-reporter runs, set the optional `analysis.piIntensityThreshold`
+number in LiSCA's `assay.json` and rerun `lisca-analyze killing-death-reporter WORKSPACE`.
+Use the same units as the integrated, background-corrected `corrected` column.
+LiSCA uses each sample's first signal channel for PI and draws the cutoff as a
+horizontal line on its per-cell fluorescence trace plots.
+LiSCA writes `results/pi_threshold_curve.csv` and `results/pi_threshold_curve.png`
+with dead and alive counts per sample and frame. A finite measurement at or
+above the cutoff counts as dead. Each frame is scored independently, and only
+ROIs with a finite measurement count toward the total. The automatic PI step
+detector still produces its survival curve, kill curve, and death times.
+Remove the setting and rerun to clear the threshold outputs.
+
+Rust callers can pass the cutoff to `run_death_reporter_pipeline_with_threshold`
+or call `run_threshold_curve` to regenerate the count outputs from existing
+fluorescence CSVs.
+
 A crop stays alive while `p_dead` is below 0.5; once it is dead, later alive labels are cleared. Python `predict` loads a Lightning checkpoint and writes `runs/viability/inference.json`. That is not `lisca_killing::run_predict_to`, which loads `model.onnx` behind the crate's `onnx` feature.
 
 ## Install

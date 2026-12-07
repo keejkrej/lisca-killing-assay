@@ -8,11 +8,13 @@
 //! `t_death` calls and sample `% viable` survival curves need no classifier.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::array::quantile;
 use crate::csv_io::{column_index, format_float, parse_f64, read_csv, write_csv_only};
 use crate::export::write_xlsx_only;
+use crate::plot::write_threshold_curve_plot;
 use crate::sample::{sample_pack_dirnames, SampleMapping};
 
 #[derive(Debug, Clone)]
@@ -46,7 +48,7 @@ pub fn run_viability(
         return Err(format!("interval must be > 0, got {interval}"));
     }
 
-    let series = load_workspace_series(workspace, mapping)?;
+    let series = load_workspace_series(workspace, mapping, Some("sum"))?;
     if series.is_empty() {
         return Err("no death-reporter fluorescence traces found to score viability".to_string());
     }
@@ -241,9 +243,115 @@ pub fn run_viability(
     Ok(())
 }
 
+#[derive(Default)]
+pub(crate) struct CellCounts {
+    pub(crate) alive: usize,
+    pub(crate) dead: usize,
+}
+
+/// Score each observed ROI independently per frame using corrected fluorescence.
+/// A value at or above the cutoff counts as dead. Passing `None` removes prior
+/// threshold artifacts.
+pub fn run_threshold_curve(
+    workspace: &Path,
+    mapping: &SampleMapping,
+    interval: f64,
+    threshold: Option<f64>,
+) -> Result<(), String> {
+    validate_threshold(threshold)?;
+    let results = workspace.join("results");
+    let csv = results.join("pi_threshold_curve.csv");
+    let png = results.join("pi_threshold_curve.png");
+    let Some(threshold) = threshold else {
+        remove_if_present(&csv)?;
+        return remove_if_present(&png);
+    };
+    if interval <= 0.0 || !interval.is_finite() {
+        return Err(format!("interval must be > 0, got {interval}"));
+    }
+
+    let mut by_sample = BTreeMap::<usize, BTreeMap<u32, CellCounts>>::new();
+    for roi in load_workspace_series(workspace, mapping, None)? {
+        let frames = by_sample.entry(roi.sample_idx).or_default();
+        for (frame, corrected) in roi.frames {
+            let counts = frames.entry(frame).or_default();
+            if corrected >= threshold {
+                counts.dead += 1;
+            } else {
+                counts.alive += 1;
+            }
+        }
+    }
+    if by_sample.is_empty() {
+        return Err("no corrected fluorescence traces found to score the PI threshold".into());
+    }
+
+    let mut rows = Vec::new();
+    for (&sample_idx, frames) in &by_sample {
+        let sample = &mapping.0[sample_idx];
+        for (&frame, counts) in frames {
+            let n_total = counts.alive + counts.dead;
+            rows.push(vec![
+                sample.name.clone(),
+                frame.to_string(),
+                format_float(f64::from(frame) * interval),
+                n_total.to_string(),
+                counts.alive.to_string(),
+                counts.dead.to_string(),
+                format_float(100.0 * counts.alive as f64 / n_total as f64),
+                format_float(100.0 * counts.dead as f64 / n_total as f64),
+                format_float(threshold),
+            ]);
+        }
+    }
+    // Drop the previous pair before publication so a failed run cannot leave
+    // files from different thresholds together.
+    remove_if_present(&csv)?;
+    remove_if_present(&png)?;
+    let result = write_threshold_curve_plot(&png, mapping, interval, threshold, &by_sample)
+        .and_then(|()| {
+            write_csv_only(
+                &csv,
+                &[
+                    "sample",
+                    "t",
+                    "minutes",
+                    "n_total",
+                    "n_alive",
+                    "n_dead",
+                    "pct_viable",
+                    "pct_dead",
+                    "threshold",
+                ],
+                &rows,
+            )
+        });
+    if result.is_err() {
+        let _ = remove_if_present(&csv);
+        let _ = remove_if_present(&png);
+    }
+    result
+}
+
+pub(crate) fn validate_threshold(threshold: Option<f64>) -> Result<(), String> {
+    if threshold.is_some_and(|value| !value.is_finite()) {
+        return Err("PI intensity threshold must be finite".into());
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("remove {}: {error}", path.display())),
+    }
+}
+
 fn load_workspace_series(
     workspace: &Path,
     mapping: &SampleMapping,
+    fallback_column: Option<&str>,
 ) -> Result<Vec<RoiSeries>, String> {
     let mut series = Vec::new();
     for (sample_idx, sample) in mapping.iter().enumerate() {
@@ -260,8 +368,8 @@ fn load_workspace_series(
                 column_index(&headers, "roi").ok_or("missing roi column in channel csv")?;
             let t_idx = column_index(&headers, "t").ok_or("missing t column in channel csv")?;
             let val_idx = column_index(&headers, "corrected")
-                .or_else(|| column_index(&headers, "sum"))
-                .ok_or("missing corrected/sum column in channel csv")?;
+                .or_else(|| fallback_column.and_then(|name| column_index(&headers, name)))
+                .ok_or_else(|| format!("missing corrected column in {}", csv_path.display()))?;
 
             let mut by_roi: BTreeMap<u32, Vec<(u32, f64)>> = BTreeMap::new();
             for row in rows {
@@ -470,6 +578,61 @@ mod tests {
             &rows,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn pi_threshold_counts_observed_rois_per_frame_and_can_be_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_trace_csv(
+            root,
+            1,
+            1,
+            &[(0, &[12.0, 10.0, 9.0]), (1, &[1.0, f64::NAN])],
+        );
+        write_trace_csv(root, 2, 1, &[(0, &[8.0, 11.0, 10.0])]);
+        write_trace_csv(root, 3, 0, &[(0, &[10.0])]);
+        let mapping = SampleMapping(vec![
+            SampleAnalysis {
+                name: "Control".into(),
+                positions: vec![1, 2],
+                signal: vec![1],
+                segmentation: 0,
+            },
+            SampleAnalysis {
+                name: "Treatment".into(),
+                positions: vec![3],
+                signal: vec![0],
+                segmentation: 0,
+            },
+        ]);
+        let csv = root.join("results/pi_threshold_curve.csv");
+        let png = root.join("results/pi_threshold_curve.png");
+        run_threshold_curve(root, &mapping, 2.5, Some(10.0)).unwrap();
+        let (_, rows) = read_csv(&csv).unwrap();
+        let observed: Vec<_> = rows
+            .iter()
+            .map(|row| row[..6].iter().map(String::as_str).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                ["Control", "0", "0", "3", "2", "1"],
+                ["Control", "1", "2.5", "2", "0", "2"],
+                ["Control", "2", "5", "2", "1", "1"],
+                ["Treatment", "0", "0", "1", "0", "1"],
+            ]
+        );
+        assert!(rows.iter().all(|row| row[8] == "10"));
+        assert!(std::fs::read(&png).unwrap().starts_with(b"\x89PNG"));
+
+        assert!(run_threshold_curve(root, &mapping, 2.5, Some(f64::INFINITY)).is_err());
+        run_threshold_curve(root, &mapping, 2.5, Some(20.0)).unwrap();
+        let (_, rows) = read_csv(&csv).unwrap();
+        assert!(rows.iter().all(|row| row[5] == "0" && row[8] == "20"));
+        run_threshold_curve(root, &mapping, 2.5, None).unwrap();
+        run_threshold_curve(root, &mapping, 2.5, None).unwrap();
+        assert!(!csv.exists() && !png.exists());
     }
 
     #[test]

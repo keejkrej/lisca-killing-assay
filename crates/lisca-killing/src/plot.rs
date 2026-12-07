@@ -1,12 +1,12 @@
 //! Figures for killing assays (`killing-death-reporter` and `killing-engagement`).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use mplot::prelude::{
     AxesStyle, Figure, FigureBuilder, FillBetweenStyle, GridPos, HistStyle, LegendStyle, LineDash,
-    LineStyle, SaveOptions, Size, TickFormat,
+    LineStyle, Marker, SaveOptions, Size, TickFormat,
 };
 use mplot::Color;
 
@@ -18,6 +18,7 @@ use crate::traces_pack::{
     discover_trace_csvs, group_trace_rows, load_trace_panels_by_sample, publish_sample_traces_xlsx,
     TracePanel,
 };
+use crate::viability::{validate_threshold, CellCounts};
 
 const FIGURE_SINGLE_WIDTH_IN: f64 = 6.5;
 const FIGURE_SINGLE_HEIGHT_IN: f64 = 5.5;
@@ -41,14 +42,44 @@ pub fn run_plot_traces(
     workspace: &Path,
     mapping: &SampleMapping,
     interval: f64,
-    columns: Option<usize>,
+    _columns: Option<usize>,
+) -> Result<(), String> {
+    run_plot_traces_with_threshold(workspace, mapping, interval, None)
+}
+
+/// Plot corrected fluorescence with an optional horizontal PI intensity cutoff.
+pub fn run_plot_traces_with_threshold(
+    workspace: &Path,
+    mapping: &SampleMapping,
+    interval: f64,
+    threshold: Option<f64>,
 ) -> Result<(), String> {
     if interval <= 0.0 {
         return Err(format!("interval must be > 0, got {interval}"));
     }
-    let _ = columns;
-    let csvs = discover_trace_csvs(&workspace.join("analysis"))?;
-    let panels = load_trace_panels_by_sample(&csvs, "corrected", mapping)?;
+    validate_threshold(threshold)?;
+    let analysis = workspace.join("analysis");
+    let mut pi_mapping;
+    let (csvs, trace_mapping) = if threshold.is_some() {
+        pi_mapping = mapping.clone();
+        let mut paths = BTreeSet::new();
+        for sample in &mut pi_mapping.0 {
+            sample.signal.truncate(1);
+            let Some(&channel) = sample.signal.first() else {
+                return Err(format!("sample '{}' has no signal channel", sample.name));
+            };
+            for position in &sample.positions {
+                let path = analysis.join(format!("Pos{position}/ch{channel}.csv"));
+                if path.is_file() {
+                    paths.insert(path);
+                }
+            }
+        }
+        (paths.into_iter().collect(), &pi_mapping)
+    } else {
+        (discover_trace_csvs(&analysis)?, mapping)
+    };
+    let panels = load_trace_panels_by_sample(&csvs, "corrected", trace_mapping)?;
     if panels.is_empty() {
         return Err("no fluorescence trace panels to plot".to_string());
     }
@@ -65,7 +96,7 @@ pub fn run_plot_traces(
             workspace.join("results").join(dirname)
         },
         "traces",
-        "fluorescence",
+        TraceMetric::Fluorescence { threshold },
         interval,
         mapping,
     )
@@ -96,10 +127,68 @@ pub fn run_plot_engagement_traces(
             workspace.join("results").join(dirname)
         },
         "engagement_traces",
-        "engagers",
+        TraceMetric::EngagerCount,
         interval_minutes,
         mapping,
     )
+}
+
+pub(crate) fn write_threshold_curve_plot(
+    path: &Path,
+    mapping: &SampleMapping,
+    interval: f64,
+    threshold: f64,
+    by_sample: &BTreeMap<usize, BTreeMap<u32, CellCounts>>,
+) -> Result<(), String> {
+    let columns = by_sample.len().min(2);
+    let (rows, cols) = grid_dimensions(by_sample.len(), columns);
+    let mut builder = figure_builder_for_grid(rows, cols);
+    for (index, (&sample, frames)) in by_sample.iter().enumerate() {
+        let label = sample_label(sample, mapping);
+        let time: Vec<_> = frames.keys().map(|&t| f64::from(t) * interval).collect();
+        let alive: Vec<_> = frames.values().map(|counts| counts.alive as f64).collect();
+        let dead: Vec<_> = frames.values().map(|counts| counts.dead as f64).collect();
+        let max_x = time.last().copied().unwrap_or_default().max(interval);
+        let max_total = frames
+            .values()
+            .map(|counts| counts.alive + counts.dead)
+            .max()
+            .unwrap_or(1) as f64;
+
+        builder = builder.panel(GridPos::new(rows, cols, index + 1), move |panel| {
+            panel.line(
+                &time,
+                &alive,
+                trace_line_style("steelblue", 1.0)
+                    .marker(Marker::Circle)
+                    .label("Alive"),
+            );
+            panel.line(
+                &time,
+                &dead,
+                trace_line_style("#d62728", 1.0)
+                    .marker(Marker::Square)
+                    .label("Dead"),
+            );
+            panel.axes(count_ticks(
+                AxesStyle::new()
+                    .title(format!("{label} (PI cutoff {threshold})"))
+                    .x_label("time (min)")
+                    .y_label("cells")
+                    .x_range(0.0, max_x)
+                    .y_range(0.0, max_total * 1.08)
+                    .legend(LegendStyle::show()),
+                max_total,
+            ));
+        });
+    }
+    for index in by_sample.len()..rows * cols {
+        builder = builder.panel(GridPos::new(rows, cols, index + 1), |panel| {
+            panel.axes(AxesStyle::new().hide(true));
+        });
+    }
+    let figure = builder.build().map_err(|error| error.to_string())?;
+    save_figure(&figure, path, SAVE_PAD_GRID_INCHES)
 }
 
 /// Combined sample survival curve (`results/survival_curve.png`).
@@ -729,11 +818,53 @@ fn companion_plot_path(primary: &Path, suffix: &str) -> PathBuf {
     primary.with_file_name(format!("{stem}_{suffix}.png"))
 }
 
-pub(crate) fn write_per_sample_metric_plots(
+#[derive(Clone, Copy)]
+enum TraceMetric {
+    Fluorescence { threshold: Option<f64> },
+    EngagerCount,
+}
+
+impl TraceMetric {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fluorescence { threshold: None } => "fluorescence",
+            Self::Fluorescence { threshold: Some(_) } => "corrected PI fluorescence",
+            Self::EngagerCount => "engagers",
+        }
+    }
+
+    fn trace_ylim(self, values: &[f64]) -> (f64, f64) {
+        let (low, high) = percentile_ylim(values);
+        match self {
+            Self::EngagerCount => (0.0, high.max(1.0)),
+            Self::Fluorescence {
+                threshold: Some(cutoff),
+            } if cutoff <= low || cutoff >= high => {
+                let min = low.min(cutoff);
+                let max = high.max(cutoff);
+                let pad = (max - min) * 0.05;
+                (min - pad, max + pad)
+            }
+            Self::Fluorescence { .. } => (low, high),
+        }
+    }
+}
+
+fn count_ticks(axes: AxesStyle, maximum: f64) -> AxesStyle {
+    // At most six ticks, spaced by a whole number of cells.
+    let maximum = maximum.floor() as u64;
+    let step = maximum.div_ceil(5).max(1);
+    let counts: Vec<_> = (0..=maximum / step).map(|index| index * step).collect();
+    let ticks: Vec<_> = counts.iter().map(|&count| count as f64).collect();
+    let labels: Vec<_> = counts.iter().map(u64::to_string).collect();
+    axes.y_tick_labels(&ticks, &labels)
+}
+
+fn write_per_sample_metric_plots(
     panels: &[TracePanel],
     sample_dir: impl Fn(usize) -> PathBuf,
     file_stem: &str,
-    y_label: &str,
+    metric: TraceMetric,
     interval: f64,
     mapping: &SampleMapping,
 ) -> Result<(), String> {
@@ -744,7 +875,7 @@ pub(crate) fn write_per_sample_metric_plots(
     for panel in panels {
         all_y.extend_from_slice(&panel.y_values);
     }
-    let shared_ylim = percentile_ylim(&all_y);
+    let shared_ylim = metric.trace_ylim(&all_y);
     let summaries: Vec<Option<SampleSummary>> = panels
         .iter()
         .map(|panel| sample_summary_curves(&panel.traces, interval))
@@ -762,15 +893,15 @@ pub(crate) fn write_per_sample_metric_plots(
         let dir = sample_dir(panel.sample);
         std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
         let primary = dir.join(format!("{file_stem}.png"));
-        let own = percentile_ylim(&panel.y_values);
+        let own = metric.trace_ylim(&panel.y_values);
         let one = std::slice::from_ref(panel);
         let summary = summaries.get(index).unwrap_or(&None);
         let own_summary = summary_ylim(summary.as_ref());
-        write_subplot_grid(one, &primary, y_label, interval, None, mapping, |_| own)?;
+        write_subplot_grid(one, &primary, metric, interval, None, mapping, |_| own)?;
         write_subplot_grid(
             one,
             &companion_plot_path(&primary, "shared_y"),
-            y_label,
+            metric,
             interval,
             None,
             mapping,
@@ -781,7 +912,7 @@ pub(crate) fn write_per_sample_metric_plots(
             one,
             std::slice::from_ref(summary),
             &summary_plot,
-            y_label,
+            metric.label(),
             None,
             mapping,
             |_| own_summary,
@@ -790,7 +921,7 @@ pub(crate) fn write_per_sample_metric_plots(
             one,
             std::slice::from_ref(summary),
             &companion_plot_path(&summary_plot, "shared_y"),
-            y_label,
+            metric.label(),
             None,
             mapping,
             |_| shared_summary,
@@ -802,7 +933,7 @@ pub(crate) fn write_per_sample_metric_plots(
 fn write_subplot_grid(
     panels: &[TracePanel],
     output_plot: &Path,
-    y_label: &str,
+    metric: TraceMetric,
     interval: f64,
     columns: Option<usize>,
     mapping: &SampleMapping,
@@ -826,9 +957,6 @@ fn write_subplot_grid(
         ));
         let title = sample_subplot_title(panel.sample, panel.traces.len(), mapping);
         let traces = panel.traces.clone();
-        let y_label = y_label.to_string();
-        let y_scientific = y_label.contains("intensity");
-
         builder = builder.panel(GridPos::new(rows, cols, index + 1), move |panel| {
             for trace in &traces {
                 let x: Vec<f64> = trace.iter().map(|(time, _)| time * interval).collect();
@@ -838,11 +966,23 @@ fn write_subplot_grid(
             let mut axes = AxesStyle::new()
                 .title(title)
                 .x_label("time (min)")
-                .y_label(y_label)
+                .y_label(metric.label())
                 .y_range(y_low, y_high)
                 .x_range(0.0, max_t.max(interval));
-            if y_scientific {
-                axes = axes.y_tick_format(TickFormat::Scientific);
+            match metric {
+                TraceMetric::EngagerCount => axes = count_ticks(axes, y_high),
+                TraceMetric::Fluorescence {
+                    threshold: Some(threshold),
+                } => {
+                    panel.axhline(
+                        threshold,
+                        trace_line_style("#d62728", 1.0)
+                            .dash(LineDash::Dashed)
+                            .label(format!("PI cutoff {threshold}")),
+                    );
+                    axes = axes.legend(LegendStyle::show());
+                }
+                TraceMetric::Fluorescence { threshold: None } => {}
             }
             panel.axes(axes);
         });
@@ -1112,6 +1252,12 @@ roi,t,minutes,tumor_cells,t_cells,engagements
         assert!(root.join("results/survival_curve.png").is_file());
         assert!(root.join("results/kill_curve.png").is_file());
         assert!(root.join("results/death_times.csv").is_file());
+        assert!(root.join("results/death_times.png").is_file());
+
+        crate::run_death_reporter_pipeline_with_threshold(root, &mapping, 2.75, Some(100.0))
+            .unwrap();
+        assert!(root.join("results/pi_threshold_curve.csv").is_file());
+        assert!(root.join("results/pi_threshold_curve.png").is_file());
         assert!(root.join("results/death_times.png").is_file());
     }
 }
