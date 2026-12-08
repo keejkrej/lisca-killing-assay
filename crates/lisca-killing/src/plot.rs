@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use mplot::prelude::{
     AxesStyle, Figure, FigureBuilder, FillBetweenStyle, GridPos, HistStyle, LegendStyle, LineDash,
-    LineStyle, Marker, SaveOptions, Size,
+    LineStyle, Marker, SaveOptions, Size, TickFormat,
 };
 use mplot::{Color, Theme};
 
@@ -660,8 +660,21 @@ fn percentile_ylim_with(
     if !(0.0 <= low_percentile && low_percentile < high_percentile && high_percentile <= 100.0) {
         return (0.0, 1.0);
     }
-    let low = percentile(&finite, low_percentile) * low_margin;
-    let high = percentile(&finite, high_percentile) / high_margin;
+    let raw_low = percentile(&finite, low_percentile);
+    let raw_high = percentile(&finite, high_percentile);
+    let span = (raw_high - raw_low).max(0.0);
+    let low = if raw_low >= 0.0 {
+        raw_low * low_margin
+    } else {
+        raw_low - span * 0.05
+    };
+    let high = if raw_high > 0.0 {
+        raw_high / high_margin
+    } else if span > 0.0 {
+        raw_high + span * 0.08
+    } else {
+        raw_high
+    };
     expand_degenerate_ylim(low, high)
 }
 
@@ -841,8 +854,8 @@ fn count_axes(axes: AxesStyle, low: f64, high: f64) -> AxesStyle {
         .collect();
     let ticks: Vec<_> = counts.iter().map(|&count| count as f64).collect();
     let labels: Vec<_> = counts.iter().map(u64::to_string).collect();
-    // TODO: Use TickFormat::Integer when the mplot pin exposes it.
     axes.y_range(first as f64, last as f64)
+        .y_tick_format(TickFormat::Integer)
         .y_tick_labels(&ticks, &labels)
 }
 
@@ -1052,11 +1065,15 @@ fn write_summary_subplot_grid(
                 .title(title)
                 .x_label("time (min)")
                 .y_label(metric.label())
-                .y_range(y_low, y_high)
+                .y_range(
+                    if matches!(metric, TraceMetric::EngagerCount) {
+                        y_low.max(0.0)
+                    } else {
+                        y_low
+                    },
+                    y_high,
+                )
                 .x_range(0.0, max_t);
-            if matches!(metric, TraceMetric::EngagerCount) {
-                axes = count_axes(axes, y_low, y_high);
-            }
             if show_legend && summary.is_some() {
                 axes = axes.legend(LegendStyle::show());
             }
@@ -1123,6 +1140,17 @@ mod tests {
         assert!(svg.contains("stroke=\"#7E4B00\"")); // dark amber median
         assert!(svg.contains("stroke=\"#007A64\"")); // teal mean
         assert_eq!(sample_color(9), sample_color(1));
+    }
+
+    #[test]
+    fn percentile_ylim_covers_full_range_including_negative_values() {
+        let (low, high) = percentile_ylim(&[-50.0, -10.0, -5.0]);
+        assert!(low < -50.0);
+        assert!(high > -5.0);
+
+        let (eng_low, eng_high) = TraceMetric::EngagerCount.trace_ylim(&[0.0, 0.0, 1.0, 3.0]);
+        assert_eq!(eng_low, 0.0);
+        assert!(eng_high > 3.0);
     }
 
     #[test]
